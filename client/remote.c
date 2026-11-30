@@ -3,7 +3,6 @@
 #include "remote.h"
 #include "key.h"
 #include <openssl/crypto.h>
-#include <openssl/rand.h>
 #include "backup.h"
 #include "recovery.h"
 #include "../common/protocol.h"
@@ -24,21 +23,6 @@
 #define MAX_PACKAGE (1024ULL * 1024ULL * 1024ULL)
 
 // 외부 키 파일에서 AES-256 키 읽기
-
-static int set_auth_token(BackupHeader *header)
-{
-    const char *token = getenv("CYBERVAULT_TOKEN");
-
-    if (!token || strlen(token) != 64 ||
-        strspn(token, "0123456789abcdef") != 64) {
-        fprintf(stderr, "[AUTH] 인증 토큰 설정 오류\n");
-        return -1;
-    }
-
-    memcpy(header->token, token, 65);
-    return 0;
-}
-
 static int connect_server(void)
 {
     const char *ip = getenv("CYBERVAULT_SERVER");
@@ -160,130 +144,39 @@ int remote_backup(const char *path)
     if (!fp)
         goto cleanup;
 
-
-    unsigned char upload_random[16];
-
-    if (RAND_bytes(upload_random, sizeof(upload_random)) != 1)
+    fd = connect_server();
+    if (fd < 0)
         goto cleanup;
-
-    for (size_t i = 0; i < sizeof(upload_random); i++)
-        snprintf(h.upload_id + i * 2, 3,
-                 "%02x", (unsigned int)upload_random[i]);
 
     h.command = CMD_BACKUP;
     h.file_size = (uint64_t)st.st_size + 64;
 
-    if (set_auth_token(&h) != 0)
+    if (send_bytes(fd, &h, sizeof(h)) != 0 ||
+        send_bytes(fd, hash, 64) != 0)
         goto cleanup;
 
-    int test_disconnected = 0;
+    size_t n;
+    uint64_t sent = 0;
 
-    // 최초 연결 + 최대 9회 재연결
-    for (int attempt = 0; attempt < 10; attempt++) {
-
-        if (attempt > 0) {
-            printf("[RESUME] 재연결 시도: %d\n", attempt);
-            sleep(2);
-        }
-
-        fd = connect_server();
-
-        if (fd < 0)
-            continue;
-
-        memset(&response, 0, sizeof(response));
-
-        if (send_bytes(fd, &h, sizeof(h)) != 0 ||
-            recv_bytes(fd, &response, sizeof(response)) != 0)
-            goto retry;
-
-        if (response.command == CMD_ERROR) {
-            if (response.status == 7)
-                goto cleanup;
-            goto retry;
-        }
-
-        // 이미 완료된 업로드의 ACK 재수신
-        if (response.command == CMD_BACKUP_ACK &&
-            response.status == 0 &&
-            response.file_size == h.file_size &&
-            response.version != 0)
-            goto success;
-
-        if (response.command != CMD_BACKUP_OFFSET ||
-            response.status != 0 ||
-            response.offset > h.file_size)
-            goto retry;
-
-        uint64_t offset = response.offset;
-
-        printf("[RESUME] 서버 저장 위치: %llu / %llu bytes\n",
-               (unsigned long long)offset,
-               (unsigned long long)h.file_size);
-
-        if (offset < 64) {
-            if (send_bytes(fd, hash + offset,
-                           64 - (size_t)offset) != 0)
-                goto retry;
-
-            offset = 64;
-        }
-
-        clearerr(fp);
-
-        if (fseeko(fp, (off_t)(offset - 64), SEEK_SET) != 0)
+    while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) {
+        if (send_bytes(fd, buf, n) != 0)
             goto cleanup;
-
-        while (offset < h.file_size) {
-            uint64_t remaining = h.file_size - offset;
-
-            size_t chunk = remaining > sizeof(buf)
-                         ? sizeof(buf) : (size_t)remaining;
-
-            size_t n = fread(buf, 1, chunk, fp);
-
-            if (n != chunk)
-                goto cleanup;
-
-            if (send_bytes(fd, buf, n) != 0)
-                goto retry;
-
-            offset += n;
-
-            // 시연 및 테스트용 강제 연결 단절
-            if (!test_disconnected &&
-                getenv("CYBERVAULT_TEST_DISCONNECT") &&
-                offset >= 65536 &&
-                offset < h.file_size) {
-
-                test_disconnected = 1;
-
-                printf("[TEST] 전송 중 강제 연결 단절\n");
-
-                shutdown(fd, SHUT_RDWR);
-                goto retry;
-            }
-        }
-
-        if (recv_bytes(fd, &response, sizeof(response)) != 0 ||
-            response.command != CMD_BACKUP_ACK ||
-            response.status != 0 ||
-            response.file_size != h.file_size ||
-            response.version == 0)
-            goto retry;
-
-success:
-        printf("[REMOTE] 원격 백업 성공: %s\n", name);
-        printf("[REMOTE] 서버 버전: %u\n", response.version);
-
-        result = 0;
-        goto cleanup;
-
-retry:
-        close(fd);
-        fd = -1;
+        sent += n;
     }
 
+    if (ferror(fp) || sent != (uint64_t)st.st_size)
+        goto cleanup;
+
+    if (recv_bytes(fd, &response, sizeof(response)) != 0 ||
+        response.command != CMD_BACKUP_ACK ||
+        response.status != 0 ||
+        response.file_size != h.file_size)
+        goto cleanup;
+
+    printf("[REMOTE] 원격 백업 성공: %s\n", name);
+    printf("[REMOTE] 서버 버전: %u\n", response.version);
+
+    result = 0;
 
 cleanup:
     OPENSSL_cleanse(key, sizeof(key));
@@ -315,8 +208,7 @@ int remote_list(const char *filename)
 
     int result = -1;
 
-    if (set_auth_token(&h) != 0 ||
-        send_bytes(fd, &h, sizeof(h)) != 0 ||
+    if (send_bytes(fd, &h, sizeof(h)) != 0 ||
         recv_bytes(fd, &response, sizeof(response)) != 0 ||
         response.command != CMD_LIST_RES ||
         response.status != 0 ||
@@ -355,16 +247,12 @@ int remote_restore(const char *filename,
     char temp_dir[] = "/tmp/cybervault-XXXXXX";
     char encrypted[256];
 
-    if (set_filename(&h, filename) != 0 ||
-        key_load(key) != 0) {
-        OPENSSL_cleanse(key, sizeof(key));
+    if (key_load(key) != 0 ||
+        set_filename(&h, filename) != 0)
         return -1;
-    }
 
-    if (!mkdtemp(temp_dir)) {
-        OPENSSL_cleanse(key, sizeof(key));
+    if (!mkdtemp(temp_dir))
         return -1;
-    }
 
     snprintf(encrypted, sizeof(encrypted),
              "%s/payload.enc", temp_dir);
@@ -376,8 +264,7 @@ int remote_restore(const char *filename,
     h.command = CMD_RESTORE;
     h.version = version;
 
-    if (set_auth_token(&h) != 0 ||
-        send_bytes(fd, &h, sizeof(h)) != 0 ||
+    if (send_bytes(fd, &h, sizeof(h)) != 0 ||
         recv_bytes(fd, &response, sizeof(response)) != 0 ||
         response.command != CMD_RESTORE_DATA ||
         response.status != 0 ||
